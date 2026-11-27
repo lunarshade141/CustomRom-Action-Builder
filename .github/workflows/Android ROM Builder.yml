@@ -1,156 +1,193 @@
-name: Android ROM Builder
+name: Build AfterlifeOS 14 for Redmi 7 (onclite)
 
 on:
   workflow_dispatch:
     inputs:
-      rom_name:
-        description: 'ROM Name (e.g. RisingOS, AfterlifeOS)'
-        required: true
-        default: 'AfterlifeOS'
-      manifest_url:
-        description: 'Manifest Git URL'
-        required: true
-        default: 'https://github.com/AfterlifeOS/android_manifest.git'
       manifest_branch:
-        description: 'Manifest Branch (e.g. fourteen)'
+        description: "AfterlifeOS manifest branch"
         required: true
-        default: '14'
-      device_codename:
-        description: 'Device Codename (e.g. violet, sweet, RMX3031)'
+        default: "14"
+        type: string
+      device_branch:
+        description: "onclite device-tree branch"
         required: true
-        default: 'violet'
-      device_name:
-        description: 'Device Name (e.g. Redmi Note 7 Pro, Realme X7 Max)'
+        default: "14"
+        type: string
+      kernel_branch:
+        description: "onclite kernel branch"
         required: true
-        default: 'Redmi Note 7 Pro'
-      lunch_combo:
-        description: 'Lunch Combo (e.g. lunch lineage_violet-userdebug)'
-        required: true
-        default: 'goafterlife violet-userdebug'
-      device_tree:
-        description: 'Device Tree Git URL'
-        required: true
-        default: 'https://github.com/ChroniX-AOSP/platform_device_xiaomi_violet.git'
-      vendor_tree:
-        description: 'Vendor Tree Git URL'
-        required: true
-        default: 'https://github.com/ChroniX-AOSP/platform_vendor_xiaomi_violet.git'
-      kernel_tree:
-        description: 'Kernel Tree Git URL'
-        required: true
-        default: 'https://github.com/ChroniX-AOSP/platform_kernel_xiaomi_violet.git -b surukuu-1.1'
+        default: "14"
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    name: Build ROM
-    runs-on: ubuntu-latest
+    name: Build AfterlifeOS 14 - onclite
+    # NOTE: A normal GitHub-hosted runner usually does not have enough disk
+    # for a full Android source checkout/build. See the notes accompanying this file.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    env:
+      MANIFEST_URL: https://github.com/AfterlifeOS/android_manifest.git
+      DEVICE_TREE_URL: https://github.com/AfterLifePrjkt13-Dev/device_xiaomi_onclite.git
+      KERNEL_TREE_URL: https://github.com/AfterLifePrjkt13-Dev/kernel_xiaomi_onclite.git
+      VENDOR_TREE_URL: https://github.com/AfterLifePrjkt13-Dev/vendor_xiaomi_onclite.git
+      DEVICE_CODENAME: onclite
+      DEVICE_NAME: Xiaomi Redmi 7
+      ROM_NAME: AfterlifeOS
+      MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
+      DEVICE_BRANCH: ${{ inputs.device_branch }}
+      KERNEL_BRANCH: ${{ inputs.kernel_branch }}
 
     steps:
-    - name: Checkout
-      uses: actions/checkout@v4
+      - name: Show runner resources
+        run: |
+          echo "=== Disk ==="
+          df -h
+          echo "=== Memory ==="
+          free -h
+          echo "=== CPU ==="
+          nproc
 
-    - name: Install Dependencies
-      run: |
-        sudo apt update
-        sudo apt install -y openjdk-11-jdk bc bison build-essential curl flex git gnupg gperf \
-        libncurses5-dev libssl-dev libxml2 libxml2-utils lzop pngcrush repo rsync \
-        schedtool squashfs-tools xsltproc zip unzip zlib1g-dev ccache
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+            git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev \
+            lib32z1-dev liblz4-tool libncurses5-dev libsdl1.2-dev libssl-dev \
+            libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools \
+            xsltproc zip unzip zlib1g-dev openjdk-17-jdk python3 python-is-python3
 
-    - name: Setup Git & Repo
-      run: |
-        git config --global user.name "${{ secrets.GIT_USERNAME }}"
-        git config --global user.email "${{ secrets.GIT_EMAIL }}"
-        mkdir -p ~/bin
-        curl https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
-        chmod +x ~/bin/repo
-        echo "$HOME/bin" >> $GITHUB_PATH
+          git lfs install
 
-    - name: Notify Telegram - Build Started
-      run: |
-        START_TIME=$(date +%s)
-        echo "START_TIME=$START_TIME" >> $GITHUB_ENV
-        curl -s -X POST "https://api.telegram.org/bot${{ secrets.TG_BOT_TOKEN }}/sendMessage" \
-        -d chat_id="${{ secrets.TG_CHAT_ID }}" \
-        -d text="🚀 *Starting Build: ${{ github.event.inputs.rom_name }}*\n━━━━━━━━━━━━━━━━━━━━\n\
-📱 *Device:* `${{ github.event.inputs.device_codename }}` ( ${{ github.event.inputs.device_name }} )\n\
-⚙️ *Variant:* `${{ github.event.inputs.lunch_combo }}`\n🕒 Time: $(date -u +%Y-%m-%d\ %H:%M UTC)\n━━━━━━━━━━━━━━━━━━━━\n\
-🔧 *Status:* Compilation started via GitHub Actions..." \
-        -d parse_mode="Markdown"
+      - name: Install Repo tool
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo \
+            -o "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
 
-    - name: Initialize Repo
-      run: |
-        mkdir rom && cd rom
-        repo init -u ${{ github.event.inputs.manifest_url }} -b ${{ github.event.inputs.manifest_branch }} --depth=1
-        repo sync -c --no-tags --no-clone-bundle -j$(nproc)
+      - name: Initialize AfterlifeOS source
+        run: |
+          mkdir -p rom
+          cd rom
 
-    - name: Clone Device Trees
-      run: |
-        cd rom
-        git clone ${{ github.event.inputs.device_tree }} device/${{ github.event.inputs.device_codename }}
-        git clone ${{ github.event.inputs.vendor_tree }} vendor/${{ github.event.inputs.device_codename }}
-        git clone ${{ github.event.inputs.kernel_tree }} kernel/${{ github.event.inputs.device_codename }}
+          repo init \
+            --depth=1 \
+            -u "$MANIFEST_URL" \
+            -b "$MANIFEST_BRANCH" \
+            --git-lfs
 
-    - name: Generate Changelog
-      run: |
-        cd rom
-        echo "📜 Changelog (last 7 days):" > changelog.txt
-        END_DATE=$(date -u +%Y-%m-%d)
-        START_DATE=$(date -u -d "-7 days" +%Y-%m-%d)
-        for dir in $(find . -maxdepth 2 -type d -name ".git" | sed 's/\/.git//'); do
-          cd "$dir"
-          echo -e "\n🔧 $(basename $(git rev-parse --show-toplevel)):" >> ../../changelog.txt
-          git log --since=$START_DATE --until=$END_DATE --pretty=format:"• %s [%an]" >> ../../changelog.txt || echo "No commits"
-          cd - > /dev/null
-        done
-        cd ..
+      - name: Sync AfterlifeOS source
+        run: |
+          cd rom
+          repo sync \
+            -c \
+            --no-clone-bundle \
+            --no-tags \
+            --optimized-fetch \
+            --prune \
+            --force-sync \
+            -j4
 
-    - name: Build ROM
-      run: |
-        cd rom
-        export ALLOW_MISSING_DEPENDENCIES=true
-        export CCACHE_EXEC=$(which ccache)
-        export USE_CCACHE=1
-        ccache -M 50G
-        source build/envsetup.sh
-        ${{ github.event.inputs.lunch_combo }}
-        mka bacon -j$(nproc)
+      - name: Verify requested device and kernel branches
+        run: |
+          git ls-remote --exit-code --heads "$DEVICE_TREE_URL" "$DEVICE_BRANCH"
+          git ls-remote --exit-code --heads "$KERNEL_TREE_URL" "$KERNEL_BRANCH"
 
-    - name: Upload to Telegram - Success
-      if: success()
-      run: |
-        END_TIME=$(date +%s)
-        DURATION=$(( (END_TIME - START_TIME) / 60 ))
-        cd rom/out/target/product/${{ github.event.inputs.device_codename }}
-        FILE=$(ls *.zip | head -n 1)
-        SIZE=$(du -h "$FILE" | cut -f1)
-        MD5=$(md5sum "$FILE" | cut -d ' ' -f1)
-        CHANGELOG=$(tail -n 60 ../../../../changelog.txt | sed 's/`/\\`/g' | head -c 3000)
+      - name: Clone onclite device, vendor and kernel trees
+        run: |
+          cd rom
 
-        curl -F document=@"$FILE" \
-             -F chat_id="${{ secrets.TG_CHAT_ID }}" \
-             -F caption="🎯 *${{ github.event.inputs.rom_name }} Build Summary*\n━━━━━━━━━━━━━━━━━━━━\n\
-🏷️ *ROM:* `${{ github.event.inputs.rom_name }}`\n\
-📱 *Device:* `${{ github.event.inputs.device_codename }}` ( ${{ github.event.inputs.device_name }} )\n\
-⚙️ *Variant:* `${{ github.event.inputs.lunch_combo }}`\n\
-📦 *Filename:* \`$FILE\`\n\
-🧩 *Size:* \`$SIZE\`\n\
-🔐 *MD5:* \`$MD5\`\n\
-⏱️ *Build Time:* \`$DURATION minutes\`\n━━━━━━━━━━━━━━━━━━━━\n\
-📝 *Changelog (Last 7 Days)*\n$CHANGELOG\n━━━━━━━━━━━━━━━━━━━━\n\
-✅ *Status:* Build completed successfully via GitHub Actions" \
-             -F parse_mode="Markdown" \
-             https://api.telegram.org/bot${{ secrets.TG_BOT_TOKEN }}/sendDocument
+          # Replace any same-path projects supplied by the ROM manifest.
+          rm -rf device/xiaomi/onclite
+          rm -rf vendor/xiaomi/onclite
+          rm -rf kernel/xiaomi/onclite
 
-    - name: Notify Telegram - Build Failed
-      if: failure()
-      run: |
-        END_TIME=$(date +%s)
-        DURATION=$(( (END_TIME - START_TIME) / 60 ))
-        curl -s -X POST "https://api.telegram.org/bot${{ secrets.TG_BOT_TOKEN }}/sendMessage" \
-        -d chat_id="${{ secrets.TG_CHAT_ID }}" \
-        -d text="❌ *${{ github.event.inputs.rom_name }} Build Failed*\n━━━━━━━━━━━━━━━━━━━━\n\
-📱 *Device:* `${{ github.event.inputs.device_codename }}` ( ${{ github.event.inputs.device_name }} )\n\
-⚙️ *Variant:* `${{ github.event.inputs.lunch_combo }}`\n\
-⏱️ *Duration:* \`$DURATION minutes\`\n━━━━━━━━━━━━━━━━━━━━\n\
-💥 *Error:* Check GitHub Actions logs for details." \
-        -d parse_mode="Markdown"
+          mkdir -p device/xiaomi vendor/xiaomi kernel/xiaomi
+
+          git clone --depth=1 --single-branch -b "$DEVICE_BRANCH" \
+            "$DEVICE_TREE_URL" device/xiaomi/onclite
+
+          # The vendor repository has no separate Android 14 branch supplied
+          # by the user, so clone its GitHub default branch.
+          git clone --depth=1 \
+            "$VENDOR_TREE_URL" vendor/xiaomi/onclite
+
+          git clone --depth=1 --single-branch -b "$KERNEL_BRANCH" \
+            "$KERNEL_TREE_URL" kernel/xiaomi/onclite
+
+      - name: Validate device-tree integration
+        run: |
+          cd rom
+
+          test -f device/xiaomi/onclite/AndroidProducts.mk
+          test -f device/xiaomi/onclite/afterlife_onclite.mk
+          test -f device/xiaomi/onclite/BoardConfig.mk
+          test -f device/xiaomi/onclite/device.mk
+          test -f vendor/xiaomi/onclite/Android.mk -o \
+               -f vendor/xiaomi/onclite/onclite-vendor.mk
+
+          echo "Device, vendor and kernel tree check:"
+          git -C device/xiaomi/onclite log -1 --oneline
+          git -C vendor/xiaomi/onclite log -1 --oneline
+          git -C kernel/xiaomi/onclite log -1 --oneline
+
+          echo "Device product registration:"
+          cat device/xiaomi/onclite/AndroidProducts.mk
+
+      - name: Build AfterlifeOS
+        run: |
+          cd rom
+
+          export USE_CCACHE=1
+          export CCACHE_EXEC="$(command -v ccache)"
+          ccache -M 20G
+          ccache -z
+
+          source build/envsetup.sh
+
+          # AfterlifeOS's manifest README documents this device-selection helper.
+          goafterlife "$DEVICE_CODENAME"
+
+          # Build the ROM package. Keep parallelism conservative on hosted runners.
+          mka bacon -j2
+
+      - name: Show build output
+        if: always()
+        run: |
+          echo "=== Disk after build ==="
+          df -h
+          echo "=== Build output directory ==="
+          if [ -d "rom/out/target/product/$DEVICE_CODENAME" ]; then
+            ls -lah "rom/out/target/product/$DEVICE_CODENAME"
+          else
+            echo "No device output directory was created."
+          fi
+
+      - name: Upload ROM ZIP
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AfterlifeOS-14-onclite
+          path: rom/out/target/product/onclite/*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload build logs if available
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AfterlifeOS-onclite-build-logs
+          path: |
+            rom/out/error.log
+            rom/out/soong.log
+            rom/out/target/product/onclite/obj/NOTICE_FILES
+          if-no-files-found: ignore
+          retention-days: 7
