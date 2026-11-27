@@ -1,3 +1,4 @@
+
 name: Build AfterlifeOS 14 for Redmi 7 (onclite)
 
 on:
@@ -25,8 +26,6 @@ permissions:
 jobs:
   build:
     name: Build AfterlifeOS 14 - onclite
-    # NOTE: A normal GitHub-hosted runner usually does not have enough disk
-    # for a full Android source checkout/build. See the notes accompanying this file.
     runs-on: ubuntu-22.04
     timeout-minutes: 360
 
@@ -35,42 +34,20 @@ jobs:
       DEVICE_TREE_URL: https://github.com/AfterLifePrjkt13-Dev/device_xiaomi_onclite.git
       KERNEL_TREE_URL: https://github.com/AfterLifePrjkt13-Dev/kernel_xiaomi_onclite.git
       VENDOR_TREE_URL: https://github.com/AfterLifePrjkt13-Dev/vendor_xiaomi_onclite.git
+
       DEVICE_CODENAME: onclite
       DEVICE_NAME: Xiaomi Redmi 7
       ROM_NAME: AfterlifeOS
+
       MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
       DEVICE_BRANCH: ${{ inputs.device_branch }}
       KERNEL_BRANCH: ${{ inputs.kernel_branch }}
 
     steps:
-      - name: Show runner resources
-        run: |
-          echo "=== Disk ==="
-          df -h
-          echo "=== Memory ==="
-          free -h
-          echo "=== CPU ==="
-          nproc
 
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
-            git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev \
-            lib32z1-dev liblz4-tool libncurses5-dev libsdl1.2-dev libssl-dev \
-            libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools \
-            xsltproc zip unzip zlib1g-dev openjdk-17-jdk python3 python-is-python3
-
-          git lfs install
-
-      - name: Install Repo tool
-        run: |
-          mkdir -p "$HOME/bin"
-          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo \
-            -o "$HOME/bin/repo"
-          chmod +x "$HOME/bin/repo"
-          echo "$HOME/bin" >> "$GITHUB_PATH"
+      # -----------------------------------------------
+      # 1. Maximize available build storage
+      # -----------------------------------------------
 
       - name: Maximize Build Space
         uses: easimon/maximize-build-space@master
@@ -82,18 +59,77 @@ jobs:
           remove-haskell: 'true'
           remove-codeql: 'true'
           remove-docker-images: 'true'
-          
-      - name: Check Available Disk Space
-        run: |
-          echo "===== DISK SPACE ====="
-          df -h
-          echo "===== DISK USAGE ====="
-          sudo du -h -d1 / 2>/dev/null | sort -hr | head -15
 
-      - name: Initialize AfterlifeOS source
+      # -----------------------------------------------
+      # 2. Inspect runner
+      # -----------------------------------------------
+
+      - name: Initial Runner Diagnostics
         run: |
-          mkdir -p rom
-          cd rom
+          echo "===== DISK ====="
+          df -hT
+
+          echo "===== INODES ====="
+          df -i
+
+          echo "===== MEMORY ====="
+          free -h
+
+          echo "===== CPU ====="
+          nproc
+
+          echo "===== WORKSPACE ====="
+          echo "$GITHUB_WORKSPACE"
+
+          echo "===== RUNNER TEMP ====="
+          echo "$RUNNER_TEMP"
+
+      # -----------------------------------------------
+      # 3. Install dependencies
+      # -----------------------------------------------
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            bc bison build-essential ccache curl flex \
+            g++-multilib gcc-multilib git git-lfs gnupg gperf \
+            imagemagick lib32ncurses-dev lib32readline-dev \
+            lib32z1-dev liblz4-tool libncurses5-dev libsdl1.2-dev \
+            libssl-dev libxml2 libxml2-utils lzop pngcrush rsync \
+            schedtool squashfs-tools xsltproc zip unzip zlib1g-dev \
+            openjdk-17-jdk python3 python-is-python3
+
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+
+          git lfs install
+
+      # -----------------------------------------------
+      # 4. Install Repo
+      # -----------------------------------------------
+
+      - name: Install Repo Tool
+        run: |
+          mkdir -p "$HOME/bin"
+
+          curl -fsSL \
+            https://storage.googleapis.com/git-repo-downloads/repo \
+            -o "$HOME/bin/repo"
+
+          chmod +x "$HOME/bin/repo"
+
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      # -----------------------------------------------
+      # 5. Initialize source
+      # -----------------------------------------------
+
+      - name: Initialize AfterlifeOS Source
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/rom"
+          cd "$GITHUB_WORKSPACE/rom"
 
           repo init \
             --depth=1 \
@@ -101,92 +137,170 @@ jobs:
             -b "$MANIFEST_BRANCH" \
             --git-lfs
 
-      - name: Sync AfterlifeOS source
+      # -----------------------------------------------
+      # 6. Shallow source synchronization
+      # -----------------------------------------------
+
+      - name: Sync AfterlifeOS Source (SHALLOW)
         run: |
-          cd rom
+          cd "$GITHUB_WORKSPACE/rom"
+
+          echo "===== DISK BEFORE SYNC ====="
+          df -h
+
           repo sync \
             -c \
+            --depth=1 \
             --no-clone-bundle \
             --no-tags \
             --optimized-fetch \
             --prune \
             --force-sync \
-            -j4
+            -j2
 
-      - name: Verify requested device and kernel branches
+          echo "===== DISK AFTER SYNC ====="
+          df -h
+
+      # -----------------------------------------------
+      # 7. Verify device and kernel branches
+      # -----------------------------------------------
+
+      - name: Verify Device and Kernel Branches
         run: |
-          git ls-remote --exit-code --heads "$DEVICE_TREE_URL" "$DEVICE_BRANCH"
-          git ls-remote --exit-code --heads "$KERNEL_TREE_URL" "$KERNEL_BRANCH"
+          git ls-remote --exit-code --heads \
+            "$DEVICE_TREE_URL" "$DEVICE_BRANCH"
 
-      - name: Clone onclite device, vendor and kernel trees
+          git ls-remote --exit-code --heads \
+            "$KERNEL_TREE_URL" "$KERNEL_BRANCH"
+
+      # -----------------------------------------------
+      # 8. Clone device, vendor and kernel
+      # -----------------------------------------------
+
+      - name: Clone onclite Trees (SHALLOW)
         run: |
-          cd rom
+          cd "$GITHUB_WORKSPACE/rom"
 
-          # Replace any same-path projects supplied by the ROM manifest.
           rm -rf device/xiaomi/onclite
           rm -rf vendor/xiaomi/onclite
           rm -rf kernel/xiaomi/onclite
 
-          mkdir -p device/xiaomi vendor/xiaomi kernel/xiaomi
+          mkdir -p device/xiaomi
+          mkdir -p vendor/xiaomi
+          mkdir -p kernel/xiaomi
 
-          git clone --depth=1 --single-branch -b "$DEVICE_BRANCH" \
-            "$DEVICE_TREE_URL" device/xiaomi/onclite
+          # Device tree
+          git clone \
+            --depth=1 \
+            --single-branch \
+            -b "$DEVICE_BRANCH" \
+            "$DEVICE_TREE_URL" \
+            device/xiaomi/onclite
 
-          # The vendor repository has no separate Android 14 branch supplied
-          # by the user, so clone its GitHub default branch.
-          git clone --depth=1 \
-            "$VENDOR_TREE_URL" vendor/xiaomi/onclite
+          # Vendor tree
+          git clone \
+            --depth=1 \
+            --single-branch \
+            "$VENDOR_TREE_URL" \
+            vendor/xiaomi/onclite
 
-          git clone --depth=1 --single-branch -b "$KERNEL_BRANCH" \
-            "$KERNEL_TREE_URL" kernel/xiaomi/onclite
+          # Kernel tree
+          git clone \
+            --depth=1 \
+            --single-branch \
+            -b "$KERNEL_BRANCH" \
+            "$KERNEL_TREE_URL" \
+            kernel/xiaomi/onclite
 
-      - name: Validate device-tree integration
+          echo "===== TREE DISK USAGE ====="
+          du -sh device/xiaomi/onclite
+          du -sh vendor/xiaomi/onclite
+          du -sh kernel/xiaomi/onclite
+
+      # -----------------------------------------------
+      # 9. Validate integration
+      # -----------------------------------------------
+
+      - name: Validate Device Tree Integration
         run: |
-          cd rom
+          cd "$GITHUB_WORKSPACE/rom"
 
           test -f device/xiaomi/onclite/AndroidProducts.mk
           test -f device/xiaomi/onclite/afterlife_onclite.mk
           test -f device/xiaomi/onclite/BoardConfig.mk
           test -f device/xiaomi/onclite/device.mk
+
           test -f vendor/xiaomi/onclite/Android.mk -o \
                -f vendor/xiaomi/onclite/onclite-vendor.mk
 
-          echo "Device, vendor and kernel tree check:"
+          echo "===== DEVICE TREE ====="
           git -C device/xiaomi/onclite log -1 --oneline
+
+          echo "===== VENDOR TREE ====="
           git -C vendor/xiaomi/onclite log -1 --oneline
+
+          echo "===== KERNEL TREE ====="
           git -C kernel/xiaomi/onclite log -1 --oneline
 
-          echo "Device product registration:"
+          echo "===== PRODUCT REGISTRATION ====="
           cat device/xiaomi/onclite/AndroidProducts.mk
+
+      # -----------------------------------------------
+      # 10. Build
+      # -----------------------------------------------
 
       - name: Build AfterlifeOS
         run: |
-          cd rom
+          cd "$GITHUB_WORKSPACE/rom"
+
+          echo "===== DISK BEFORE BUILD ====="
+          df -h
 
           export USE_CCACHE=1
           export CCACHE_EXEC="$(command -v ccache)"
-          ccache -M 20G
+
+          ccache -M 8G
           ccache -z
 
           source build/envsetup.sh
 
-          # AfterlifeOS's manifest README documents this device-selection helper.
           goafterlife "$DEVICE_CODENAME"
 
-          # Build the ROM package. Keep parallelism conservative on hosted runners.
           mka bacon -j2
 
-      - name: Show build output
+      # -----------------------------------------------
+      # 11. Build diagnostics
+      # -----------------------------------------------
+
+      - name: Build Diagnostics
         if: always()
         run: |
-          echo "=== Disk after build ==="
-          df -h
-          echo "=== Build output directory ==="
-          if [ -d "rom/out/target/product/$DEVICE_CODENAME" ]; then
-            ls -lah "rom/out/target/product/$DEVICE_CODENAME"
+          echo "===== DISK ====="
+          df -hT
+
+          echo "===== INODES ====="
+          df -i
+
+          echo "===== MEMORY ====="
+          free -h
+
+          echo "===== ROM SOURCE SIZE ====="
+          du -sh "$GITHUB_WORKSPACE/rom" 2>/dev/null || true
+
+          echo "===== OUTPUT SIZE ====="
+          du -sh "$GITHUB_WORKSPACE/rom/out" 2>/dev/null || true
+
+          echo "===== OUTPUT FILES ====="
+
+          if [ -d "rom/out/target/product/onclite" ]; then
+            ls -lah rom/out/target/product/onclite
           else
-            echo "No device output directory was created."
+            echo "No device output directory created."
           fi
+
+      # -----------------------------------------------
+      # 12. Upload ROM
+      # -----------------------------------------------
 
       - name: Upload ROM ZIP
         if: success()
@@ -198,7 +312,11 @@ jobs:
           compression-level: 0
           retention-days: 7
 
-      - name: Upload build logs if available
+      # -----------------------------------------------
+      # 13. Upload failure logs
+      # -----------------------------------------------
+
+      - name: Upload Build Logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
