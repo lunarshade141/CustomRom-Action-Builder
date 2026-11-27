@@ -9,28 +9,41 @@ on:
         required: true
         default: "14"
         type: string
+
       device_branch:
-        description: "onclite device-tree branch"
+        description: "onclite device tree branch"
         required: true
         default: "14"
         type: string
+
       kernel_branch:
         description: "onclite kernel branch"
         required: true
         default: "14"
         type: string
 
+      vendor_branch:
+        description: "Vendor branch (empty = repository default)"
+        required: false
+        default: ""
+        type: string
+
 permissions:
   contents: read
 
+concurrency:
+  group: afterlifeos-onclite
+  cancel-in-progress: false
+
 jobs:
   build:
-    name: Build AfterlifeOS 14 - onclite
+    name: AfterlifeOS 14 - onclite
     runs-on: ubuntu-22.04
     timeout-minutes: 360
 
     env:
       MANIFEST_URL: https://github.com/AfterlifeOS/android_manifest.git
+
       DEVICE_TREE_URL: https://github.com/AfterLifePrjkt13-Dev/device_xiaomi_onclite.git
       KERNEL_TREE_URL: https://github.com/AfterLifePrjkt13-Dev/kernel_xiaomi_onclite.git
       VENDOR_TREE_URL: https://github.com/AfterLifePrjkt13-Dev/vendor_xiaomi_onclite.git
@@ -42,105 +55,232 @@ jobs:
       MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
       DEVICE_BRANCH: ${{ inputs.device_branch }}
       KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+      VENDOR_BRANCH: ${{ inputs.vendor_branch }}
+
+      # All large temporary/build data goes to the dedicated volume.
+      TMPDIR: ${{ github.workspace }}/.tmp
+      TEMP: ${{ github.workspace }}/.tmp
+      TMP: ${{ github.workspace }}/.tmp
+
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      USE_CCACHE: "1"
+
+      APT_LISTS: ${{ github.workspace }}/.apt/lists
+      APT_ARCHIVES: ${{ github.workspace }}/.apt/archives
 
     steps:
 
-      # -----------------------------------------------
-      # 1. Maximize available build storage
-      # -----------------------------------------------
-
-      - name: Diagnose root disk usage
-        run: |
-          echo "=== Root filesystem ==="
-          df -hT /
-
-          echo "=== Largest root directories ==="
-          sudo du -xhd1 / 2>/dev/null | sort -h
-
-          echo "=== Home directory ==="
-          sudo du -xhd2 /home/runner 2>/dev/null | sort -h | tail -30
-
-          echo "=== Var directory ==="
-          sudo du -xhd2 /var 2>/dev/null | sort -h | tail -30
-
-          echo "=== Runner directory ==="
-          sudo du -xhd2 /home/runner/actions-runner 2>/dev/null | sort -h | tail -30
+      # ================================================
+      # 1. SAFE ROOT CLEANUP
+      # ================================================
 
       - name: Clean safe system caches
+        shell: bash
         run: |
+          set -euo pipefail
+
+          echo "Cleaning package cache..."
           sudo apt-get clean || true
-          sudo rm -rf /var/lib/apt/lists/*
-          sudo journalctl --vacuum-size=500M || true
 
-          echo "=== Root space after cleanup ==="
+          echo "Cleaning old package indexes..."
+          sudo rm -rf /var/lib/apt/lists/*
+
+          echo "Limiting old system journal..."
+          sudo journalctl --vacuum-size=250M || true
+
+          echo "========== ROOT AFTER CLEANUP =========="
           df -hT /
-          
-      - name: Maximize Build Space
-        uses: easimon/maximize-build-space@master
-        with:
-          root-reserve-mb: 10240
-          swap-size-mb: 1024
-          remove-dotnet: 'true'
-          remove-android: 'true'
-          remove-haskell: 'true'
-          remove-codeql: 'true'
-          remove-docker-images: 'true'
 
-      # -----------------------------------------------
-      # 2. Inspect runner
-      # -----------------------------------------------
+      # ================================================
+      # 2. STORAGE PREFLIGHT
+      # ================================================
 
-      - name: Initial Runner Diagnostics
+      - name: Inspect and validate storage
+        shell: bash
         run: |
-          echo "===== DISK ====="
-          df -hT
+          set -euo pipefail
 
-          echo "===== INODES ====="
-          df -i
+          echo "========== RUNNER INFORMATION =========="
+          echo "Workspace: $GITHUB_WORKSPACE"
+          echo "Runner temp: $RUNNER_TEMP"
+          echo "Home: $HOME"
 
-          echo "===== MEMORY ====="
+          echo "========== FILESYSTEMS =========="
+          df -hT /
+          df -hT "$GITHUB_WORKSPACE"
+
+          echo "========== MOUNT DETAILS =========="
+          findmnt -T /
+          findmnt -T "$GITHUB_WORKSPACE"
+          findmnt -T "$RUNNER_TEMP"
+
+          echo "========== INODES =========="
+          df -i / "$GITHUB_WORKSPACE"
+
+          echo "========== MEMORY =========="
           free -h
+          echo "CPU cores: $(nproc)"
 
-          echo "===== CPU ====="
-          nproc
+          root_free=$(df -PB1 --output=avail / | tail -1 | tr -d ' ')
+          workspace_free=$(df -PB1 --output=avail "$GITHUB_WORKSPACE" | tail -1 | tr -d ' ')
 
-          echo "===== WORKSPACE ====="
-          echo "$GITHUB_WORKSPACE"
+          root_gb=$((root_free / 1073741824))
+          workspace_gb=$((workspace_free / 1073741824))
 
-          echo "===== RUNNER TEMP ====="
-          echo "$RUNNER_TEMP"
+          echo "Root free: ${root_gb} GiB"
+          echo "Workspace free: ${workspace_gb} GiB"
 
-      # -----------------------------------------------
-      # 3. Install dependencies
-      # -----------------------------------------------
+          # Root must retain space for runner logs and system operations.
+          if (( root_free < 1073741824 )); then
+            echo "::error::Less than 1 GiB free on root filesystem."
+            exit 1
+          fi
 
-      - name: Install Build Dependencies
+          # We target a compact shallow checkout.
+          # This is a practical preflight threshold, not a claim
+          # that every AfterlifeOS checkout has the same size.
+          if (( workspace_free < 75 * 1073741824 )); then
+            echo "::error::Less than 75 GiB free in workspace."
+            exit 1
+          fi
+
+          echo "========== ROOT DIRECTORY DIAGNOSTICS =========="
+          sudo du -xhd1 / 2>/dev/null | sort -hr | head -20 || true
+
+          echo "Storage preflight passed."
+
+      # ================================================
+      # 3. WORKSPACE PREPARATION
+      # ================================================
+
+      - name: Prepare workspace
+        shell: bash
         run: |
-          sudo apt-get update
+          set -euo pipefail
 
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            bc bison build-essential ccache curl flex \
-            g++-multilib gcc-multilib git git-lfs gnupg gperf \
-            imagemagick lib32ncurses-dev lib32readline-dev \
-            lib32z1-dev liblz4-tool libncurses5-dev libsdl1.2-dev \
-            libssl-dev libxml2 libxml2-utils lzop pngcrush rsync \
-            schedtool squashfs-tools xsltproc zip unzip zlib1g-dev \
-            openjdk-17-jdk python3 python-is-python3
+          mkdir -p "$TMPDIR"
+          mkdir -p "$CCACHE_DIR"
+          mkdir -p "$APT_LISTS/partial"
+          mkdir -p "$APT_ARCHIVES/partial"
+          mkdir -p "$GITHUB_WORKSPACE/rom"
 
-          sudo apt-get clean
-          sudo rm -rf /var/lib/apt/lists/*
+          chmod 700 "$TMPDIR"
+
+          echo "========== WORKSPACE LOCATIONS =========="
+          df -hT "$TMPDIR"
+          df -hT "$CCACHE_DIR"
+          df -hT "$GITHUB_WORKSPACE/rom"
+
+      # ================================================
+      # 4. DEPENDENCIES
+      # ================================================
+
+      - name: Install missing build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          packages=(
+            bc
+            bison
+            build-essential
+            ccache
+            curl
+            flex
+            g++-multilib
+            gcc-multilib
+            git
+            git-lfs
+            gnupg
+            gperf
+            imagemagick
+            lib32ncurses-dev
+            lib32readline-dev
+            lib32z1-dev
+            liblz4-tool
+            libncurses5-dev
+            libsdl1.2-dev
+            libssl-dev
+            libxml2
+            libxml2-utils
+            lzop
+            pngcrush
+            rsync
+            schedtool
+            squashfs-tools
+            xsltproc
+            zip
+            unzip
+            zlib1g-dev
+            openjdk-17-jdk
+            python3
+            python-is-python3
+          )
+
+          missing=()
+
+          for package in "${packages[@]}"; do
+            status=$(dpkg-query -W \
+              -f='${db:Status-Status}' "$package" 2>/dev/null || true)
+
+            if [[ "$status" != "installed" ]]; then
+              missing+=("$package")
+            fi
+          done
+
+          if (( ${#missing[@]} > 0 )); then
+            echo "Missing packages: ${missing[*]}"
+
+            root_free=$(df -PB1 --output=avail / | tail -1 | tr -d ' ')
+
+            if (( root_free < 4 * 1073741824 )); then
+              echo "::error::At least 4 GiB root space is required to install missing packages."
+              exit 1
+            fi
+
+            sudo apt-get \
+              -o "Dir::State::lists=$APT_LISTS" \
+              -o "Dir::Cache::archives=$APT_ARCHIVES" \
+              update
+
+            sudo apt-get \
+              -o "Dir::State::lists=$APT_LISTS" \
+              -o "Dir::Cache::archives=$APT_ARCHIVES" \
+              install -y --no-install-recommends "${missing[@]}"
+
+            sudo apt-get \
+              -o "Dir::State::lists=$APT_LISTS" \
+              -o "Dir::Cache::archives=$APT_ARCHIVES" \
+              clean
+          else
+            echo "All required packages are already installed."
+          fi
 
           git lfs install
 
-      # -----------------------------------------------
-      # 4. Install Repo
-      # -----------------------------------------------
+          echo "========== TOOL VERSIONS =========="
+          git --version
+          git lfs version
+          java -version
+          python3 --version
+          ccache --version
 
-      - name: Install Repo Tool
+          echo "========== DISK AFTER DEPENDENCIES =========="
+          df -hT /
+          df -hT "$GITHUB_WORKSPACE"
+
+      # ================================================
+      # 5. REPO TOOL
+      # ================================================
+
+      - name: Install Repo
+        shell: bash
         run: |
+          set -euo pipefail
+
           mkdir -p "$HOME/bin"
 
-          curl -fsSL \
+          curl -fL \
             https://storage.googleapis.com/git-repo-downloads/repo \
             -o "$HOME/bin/repo"
 
@@ -148,13 +288,20 @@ jobs:
 
           echo "$HOME/bin" >> "$GITHUB_PATH"
 
-      # -----------------------------------------------
-      # 5. Initialize source
-      # -----------------------------------------------
+          git config --global user.name "ROM Builder"
+          git config --global user.email "rom-builder@example.invalid"
 
-      - name: Initialize AfterlifeOS Source
+          "$HOME/bin/repo" version
+
+      # ================================================
+      # 6. MANIFEST INITIALIZATION
+      # ================================================
+
+      - name: Initialize AfterlifeOS manifest
+        shell: bash
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/rom"
+          set -euo pipefail
+
           cd "$GITHUB_WORKSPACE/rom"
 
           repo init \
@@ -163,20 +310,31 @@ jobs:
             -b "$MANIFEST_BRANCH" \
             --git-lfs
 
-      # -----------------------------------------------
-      # 6. Shallow source synchronization
-      # -----------------------------------------------
+          echo "========== MANIFEST CONFIGURATION =========="
+          git -C .repo/manifests log -1 --oneline
 
-      - name: Sync AfterlifeOS Source (SHALLOW)
+          echo "========== DISK =========="
+          df -hT "$GITHUB_WORKSPACE"
+
+      # ================================================
+      # 7. SHALLOW SOURCE SYNC
+      # ================================================
+
+      - name: Sync AfterlifeOS source
+        shell: bash
         run: |
+          set -euo pipefail
+
           cd "$GITHUB_WORKSPACE/rom"
 
-          echo "===== DISK BEFORE SYNC ====="
-          df -h
+          echo "Starting shallow source synchronization..."
+
+          # IMPORTANT:
+          # --depth=1 belongs to repo init.
+          # Do NOT pass --depth to repo sync.
 
           repo sync \
             -c \
-            --depth=1 \
             --no-clone-bundle \
             --no-tags \
             --optimized-fetch \
@@ -184,38 +342,61 @@ jobs:
             --force-sync \
             -j2
 
-          echo "===== DISK AFTER SYNC ====="
-          df -h
+          echo "========== SYNC COMPLETE =========="
 
-      # -----------------------------------------------
-      # 7. Verify device and kernel branches
-      # -----------------------------------------------
+          echo "Source size:"
+          du -sh .
 
-      - name: Verify Device and Kernel Branches
+          echo "Git metadata size:"
+          du -sh .repo 2>/dev/null || true
+
+          echo "========== DISK AFTER SYNC =========="
+          df -hT /
+          df -hT "$GITHUB_WORKSPACE"
+
+          workspace_free=$(df -PB1 --output=avail "$GITHUB_WORKSPACE" | tail -1 | tr -d ' ')
+
+          if (( workspace_free < 20 * 1073741824 )); then
+            echo "::error::Less than 20 GiB remains after source synchronization."
+            echo "Not enough safety margin for compilation."
+            exit 1
+          fi
+
+      # ================================================
+      # 8. VERIFY DEVICE AND KERNEL BRANCHES
+      # ================================================
+
+      - name: Verify device and kernel branches
+        shell: bash
         run: |
+          set -euo pipefail
+
+          echo "Checking device branch..."
           git ls-remote --exit-code --heads \
             "$DEVICE_TREE_URL" "$DEVICE_BRANCH"
 
+          echo "Checking kernel branch..."
           git ls-remote --exit-code --heads \
             "$KERNEL_TREE_URL" "$KERNEL_BRANCH"
 
-      # -----------------------------------------------
-      # 8. Clone device, vendor and kernel
-      # -----------------------------------------------
+          echo "Checking vendor repository..."
+          git ls-remote --exit-code "$VENDOR_TREE_URL" HEAD
 
-      - name: Clone onclite Trees (SHALLOW)
+      # ================================================
+      # 9. DEVICE TREE
+      # ================================================
+
+      - name: Clone onclite device tree
+        shell: bash
         run: |
+          set -euo pipefail
+
           cd "$GITHUB_WORKSPACE/rom"
 
-          rm -rf device/xiaomi/onclite
-          rm -rf vendor/xiaomi/onclite
-          rm -rf kernel/xiaomi/onclite
-
           mkdir -p device/xiaomi
-          mkdir -p vendor/xiaomi
-          mkdir -p kernel/xiaomi
 
-          # Device tree
+          rm -rf device/xiaomi/onclite
+
           git clone \
             --depth=1 \
             --single-branch \
@@ -223,14 +404,57 @@ jobs:
             "$DEVICE_TREE_URL" \
             device/xiaomi/onclite
 
-          # Vendor tree
-          git clone \
-            --depth=1 \
-            --single-branch \
-            "$VENDOR_TREE_URL" \
-            vendor/xiaomi/onclite
+          echo "Device tree commit:"
+          git -C device/xiaomi/onclite log -1 --oneline
 
-          # Kernel tree
+      # ================================================
+      # 10. VENDOR TREE
+      # ================================================
+
+      - name: Clone onclite vendor tree
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$GITHUB_WORKSPACE/rom"
+
+          mkdir -p vendor/xiaomi
+
+          rm -rf vendor/xiaomi/onclite
+
+          if [[ -n "$VENDOR_BRANCH" ]]; then
+            git clone \
+              --depth=1 \
+              --single-branch \
+              -b "$VENDOR_BRANCH" \
+              "$VENDOR_TREE_URL" \
+              vendor/xiaomi/onclite
+          else
+            git clone \
+              --depth=1 \
+              --single-branch \
+              "$VENDOR_TREE_URL" \
+              vendor/xiaomi/onclite
+          fi
+
+          echo "Vendor tree commit:"
+          git -C vendor/xiaomi/onclite log -1 --oneline
+
+      # ================================================
+      # 11. KERNEL TREE
+      # ================================================
+
+      - name: Clone onclite kernel tree
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$GITHUB_WORKSPACE/rom"
+
+          mkdir -p kernel/xiaomi
+
+          rm -rf kernel/xiaomi/onclite
+
           git clone \
             --depth=1 \
             --single-branch \
@@ -238,118 +462,173 @@ jobs:
             "$KERNEL_TREE_URL" \
             kernel/xiaomi/onclite
 
-          echo "===== TREE DISK USAGE ====="
-          du -sh device/xiaomi/onclite
-          du -sh vendor/xiaomi/onclite
-          du -sh kernel/xiaomi/onclite
-
-      # -----------------------------------------------
-      # 9. Validate integration
-      # -----------------------------------------------
-
-      - name: Validate Device Tree Integration
-        run: |
-          cd "$GITHUB_WORKSPACE/rom"
-
-          test -f device/xiaomi/onclite/AndroidProducts.mk
-          test -f device/xiaomi/onclite/afterlife_onclite.mk
-          test -f device/xiaomi/onclite/BoardConfig.mk
-          test -f device/xiaomi/onclite/device.mk
-
-          test -f vendor/xiaomi/onclite/Android.mk -o \
-               -f vendor/xiaomi/onclite/onclite-vendor.mk
-
-          echo "===== DEVICE TREE ====="
-          git -C device/xiaomi/onclite log -1 --oneline
-
-          echo "===== VENDOR TREE ====="
-          git -C vendor/xiaomi/onclite log -1 --oneline
-
-          echo "===== KERNEL TREE ====="
+          echo "Kernel tree commit:"
           git -C kernel/xiaomi/onclite log -1 --oneline
 
-          echo "===== PRODUCT REGISTRATION ====="
-          cat device/xiaomi/onclite/AndroidProducts.mk
+      # ================================================
+      # 12. DEVICE VALIDATION
+      # ================================================
 
-      # -----------------------------------------------
-      # 10. Build
-      # -----------------------------------------------
-
-      - name: Build AfterlifeOS
+      - name: Validate onclite configuration
+        shell: bash
         run: |
+          set -euo pipefail
+
           cd "$GITHUB_WORKSPACE/rom"
 
-          echo "===== DISK BEFORE BUILD ====="
-          df -h
+          DEVICE_DIR="device/xiaomi/onclite"
+          VENDOR_DIR="vendor/xiaomi/onclite"
+          KERNEL_DIR="kernel/xiaomi/onclite"
 
-          export USE_CCACHE=1
-          export CCACHE_EXEC="$(command -v ccache)"
+          echo "Checking required device files..."
+
+          test -f "$DEVICE_DIR/AndroidProducts.mk"
+          test -f "$DEVICE_DIR/BoardConfig.mk"
+          test -f "$DEVICE_DIR/device.mk"
+          test -f "$DEVICE_DIR/afterlife_onclite.mk"
+
+          echo "Checking product registration..."
+
+          grep -R "afterlife_onclite" \
+            "$DEVICE_DIR/AndroidProducts.mk"
+
+          echo "Checking vendor tree..."
+
+          if ! find "$VENDOR_DIR" -maxdepth 3 -type f \
+            \( -name "onclite-vendor.mk" \
+            -o -name "Android.mk" \
+            -o -name "Android.bp" \) | grep -q .; then
+            echo "::error::No expected vendor build files found."
+            exit 1
+          fi
+
+          echo "Checking kernel tree..."
+          test -d "$KERNEL_DIR"
+
+          echo "========== TREE VALIDATION COMPLETE =========="
+
+          echo "========== STORAGE =========="
+          df -hT "$GITHUB_WORKSPACE"
+
+      # ================================================
+      # 13. CCACHE
+      # ================================================
+
+      - name: Configure compiler cache
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          export CCACHE_DIR="$GITHUB_WORKSPACE/.ccache"
 
           ccache -M 8G
           ccache -z
 
+          echo "========== CCACHE =========="
+          ccache -s
+
+      # ================================================
+      # 14. ROM COMPILATION
+      # ================================================
+
+      - name: Build AfterlifeOS
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$GITHUB_WORKSPACE/rom"
+
+          export USE_CCACHE=1
+          export CCACHE_DIR="$GITHUB_WORKSPACE/.ccache"
+          export CCACHE_EXEC="$(command -v ccache)"
+
+          export TMPDIR="$GITHUB_WORKSPACE/.tmp"
+          export TEMP="$TMPDIR"
+          export TMP="$TMPDIR"
+
+          echo "========== PRE-BUILD STORAGE =========="
+          df -hT /
+          df -hT "$GITHUB_WORKSPACE"
+
+          echo "========== INITIALIZING BUILD =========="
+
           source build/envsetup.sh
 
-          goafterlife "$DEVICE_CODENAME"
+          # Matches the user-facing builder README's
+          # device-userdebug lunch convention.
+          goafterlife "$DEVICE_CODENAME-userdebug"
+
+          echo "========== BUILDING ROM =========="
 
           mka bacon -j2
 
-      # -----------------------------------------------
-      # 11. Build diagnostics
-      # -----------------------------------------------
+          echo "========== BUILD SUCCESSFUL =========="
 
-      - name: Build Diagnostics
+          ccache -s
+
+          echo "========== OUTPUT FILES =========="
+
+          ls -lah "out/target/product/$DEVICE_CODENAME"
+
+      # ================================================
+      # 15. FINAL DIAGNOSTICS
+      # ================================================
+
+      - name: Final diagnostics
         if: always()
+        shell: bash
         run: |
-          echo "===== DISK ====="
+          echo "========== FILESYSTEMS =========="
           df -hT
 
-          echo "===== INODES ====="
+          echo "========== INODES =========="
           df -i
 
-          echo "===== MEMORY ====="
+          echo "========== MEMORY =========="
           free -h
 
-          echo "===== ROM SOURCE SIZE ====="
+          echo "========== ROM SOURCE =========="
           du -sh "$GITHUB_WORKSPACE/rom" 2>/dev/null || true
 
-          echo "===== OUTPUT SIZE ====="
-          du -sh "$GITHUB_WORKSPACE/rom/out" 2>/dev/null || true
-
-          echo "===== OUTPUT FILES ====="
-
-          if [ -d "rom/out/target/product/onclite" ]; then
-            ls -lah rom/out/target/product/onclite
+          echo "========== BUILD OUTPUT =========="
+          if [ -d "$GITHUB_WORKSPACE/rom/out/target/product/onclite" ]; then
+            du -sh "$GITHUB_WORKSPACE/rom/out/target/product/onclite"
+            ls -lah "$GITHUB_WORKSPACE/rom/out/target/product/onclite"
           else
-            echo "No device output directory created."
+            echo "No build output directory."
           fi
 
-      # -----------------------------------------------
-      # 12. Upload ROM
-      # -----------------------------------------------
+          echo "========== ROOT USAGE =========="
+          sudo du -xhd1 / 2>/dev/null | sort -hr | head -15 || true
 
-      - name: Upload ROM ZIP
+      # ================================================
+      # 16. UPLOAD ROM
+      # ================================================
+
+      - name: Upload AfterlifeOS ROM
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: AfterlifeOS-14-onclite
-          path: rom/out/target/product/onclite/*.zip
+          path: |
+            rom/out/target/product/onclite/*.zip
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
 
-      # -----------------------------------------------
-      # 13. Upload failure logs
-      # -----------------------------------------------
+      # ================================================
+      # 17. FAILURE LOGS
+      # ================================================
 
-      - name: Upload Build Logs
+      - name: Upload failure logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: AfterlifeOS-onclite-build-logs
+          name: AfterlifeOS-onclite-failure-logs
           path: |
             rom/out/error.log
             rom/out/soong.log
-            rom/out/target/product/onclite/obj/NOTICE_FILES
+            rom/.repo/repo/.git/logs
           if-no-files-found: ignore
+          compression-level: 0
           retention-days: 7
