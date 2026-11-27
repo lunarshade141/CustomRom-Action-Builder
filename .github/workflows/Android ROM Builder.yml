@@ -49,6 +49,32 @@ jobs:
       # 1. Maximize available build storage
       # -----------------------------------------------
 
+      - name: Diagnose root disk usage
+        run: |
+          echo "=== Root filesystem ==="
+          df -hT /
+
+          echo "=== Largest root directories ==="
+          sudo du -xhd1 / 2>/dev/null | sort -h
+
+          echo "=== Home directory ==="
+          sudo du -xhd2 /home/runner 2>/dev/null | sort -h | tail -30
+
+          echo "=== Var directory ==="
+          sudo du -xhd2 /var 2>/dev/null | sort -h | tail -30
+
+          echo "=== Runner directory ==="
+          sudo du -xhd2 /home/runner/actions-runner 2>/dev/null | sort -h | tail -30
+
+      - name: Clean safe system caches
+        run: |
+          sudo apt-get clean || true
+          sudo rm -rf /var/lib/apt/lists/*
+          sudo journalctl --vacuum-size=500M || true
+
+          echo "=== Root space after cleanup ==="
+          df -hT /
+          
       - name: Maximize Build Space
         uses: easimon/maximize-build-space@master
         with:
