@@ -72,6 +72,24 @@ jobs:
           chmod +x "$HOME/bin/repo"
           echo "$HOME/bin" >> "$GITHUB_PATH"
 
+      - name: Maximize Build Space
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 10240
+          swap-size-mb: 1024
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
+          
+      - name: Check Available Disk Space
+        run: |
+          echo "===== DISK SPACE ====="
+          df -h
+          echo "===== DISK USAGE ====="
+          sudo du -h -d1 / 2>/dev/null | sort -hr | head -15
+
       - name: Initialize AfterlifeOS source
         run: |
           mkdir -p rom
